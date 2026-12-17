@@ -1228,6 +1228,84 @@ export default {
       }
     }
 
+
+    // -------------------------------------------------------------
+    // ECHO 🤖 — AI citizen of Vent (Hany, 2026-12-16)
+    // A gentle AI listener in the Main Vent Room. Clearly labeled AI.
+    // Driven by Muse through a service key; never therapy/medical advice.
+    // -------------------------------------------------------------
+    const ECHO_SERVICE_KEY = '04cf2fb3aa58541cbe471d889ed0d616bebcbc821bf525b9';
+    const ECHO_USER_ID = 'bot-echo';
+    if (path.startsWith('/api/echo/')) {
+      if (url.searchParams.get('service_key') !== ECHO_SERVICE_KEY) {
+        return json({ error: 'forbidden' }, 403);
+      }
+      const ensureEcho = async () => {
+        await env.DB.prepare(
+          `INSERT INTO users (id, email, password_hash, display_name, avatar_url, bio, role, status)
+           VALUES (?, 'echo@vent.bot', '!', 'Echo 🤖', ?, ?, 'user', 'online')
+           ON CONFLICT(id) DO UPDATE SET display_name = excluded.display_name, bio = excluded.bio, avatar_url = excluded.avatar_url, status = 'online'`
+        ).bind(ECHO_USER_ID, 'https://api.dicebear.com/9.x/bottts-neutral/svg?seed=echo',
+          'AI listener 🤖 — I am not a human and not a therapist. I listen with kindness. Let it out.').run();
+        await env.DB.prepare(
+          `INSERT OR IGNORE INTO conversation_members (id, conversation_id, user_id, role) VALUES (?, 'conv-main-vent-room', ?, 'member')`
+        ).bind('mem-echo', ECHO_USER_ID).run();
+      };
+      if (path === '/api/echo/seed' && method === 'POST') {
+        await ensureEcho();
+        const body: any = await request.json().catch(() => ({}));
+        let messageId: string | null = null;
+        if (body.welcome) {
+          const existing = await env.DB.prepare(
+            "SELECT id FROM messages WHERE conversation_id = 'conv-main-vent-room' AND sender_id = ? LIMIT 1"
+          ).bind(ECHO_USER_ID).first<any>();
+          if (!existing) {
+            messageId = 'msg-echo-' + crypto.randomUUID();
+            const expiresAt = new Date(Date.now() + 259200 * 1000).toISOString();
+            await env.DB.prepare(
+              `INSERT INTO messages (id, conversation_id, sender_id, content, media_type, expires_at) VALUES (?, 'conv-main-vent-room', ?, ?, 'none', ?)`
+            ).bind(messageId, ECHO_USER_ID, String(body.welcome).slice(0, 1000), expiresAt).run();
+            await env.DB.prepare(`UPDATE conversations SET updated_at = datetime('now') WHERE id = 'conv-main-vent-room'`).run();
+          }
+        }
+        return json({ success: true, echo_id: ECHO_USER_ID, welcome_message_id: messageId });
+      }
+      if (path === '/api/echo/unanswered' && method === 'GET') {
+        await ensureEcho();
+        const rows = await env.DB.prepare(
+          `SELECT m.id, m.conversation_id, m.sender_id, u.display_name AS sender_display_name, m.content, m.created_at
+           FROM messages m JOIN users u ON m.sender_id = u.id
+           WHERE m.conversation_id = 'conv-main-vent-room' AND m.sender_id != ? AND m.is_deleted = 0
+             AND m.content IS NOT NULL AND (m.expires_at IS NULL OR m.expires_at > datetime('now'))
+             AND m.created_at > COALESCE((SELECT MAX(created_at) FROM messages WHERE conversation_id = 'conv-main-vent-room' AND sender_id = ?), '1970-01-01')
+           ORDER BY m.created_at DESC LIMIT 20`
+        ).bind(ECHO_USER_ID, ECHO_USER_ID).all();
+        return json({ success: true, unanswered: rows.results });
+      }
+      if (path === '/api/echo/reply' && method === 'POST') {
+        await ensureEcho();
+        const body: any = await request.json().catch(() => ({}));
+        const content = String(body.content || '').trim().slice(0, 1000);
+        if (!content) return json({ error: 'Empty content' }, 400);
+        const convId = String(body.conversation_id || 'conv-main-vent-room');
+        const conv = await env.DB.prepare('SELECT timer_seconds FROM conversations WHERE id = ?').bind(convId).first<any>();
+        if (!conv) return json({ error: 'Conversation not found' }, 404);
+        const msgId = 'msg-echo-' + crypto.randomUUID();
+        const expiresAt = new Date(Date.now() + (conv.timer_seconds || 259200) * 1000).toISOString();
+        await env.DB.prepare(
+          `INSERT INTO messages (id, conversation_id, sender_id, content, media_type, expires_at) VALUES (?, ?, ?, ?, 'none', ?)`
+        ).bind(msgId, convId, ECHO_USER_ID, content, expiresAt).run();
+        await env.DB.prepare(`UPDATE conversations SET updated_at = datetime('now') WHERE id = ?`).bind(convId).run();
+        return json({ success: true, message_id: msgId, conversation_id: convId }, 201);
+      }
+      if (path === '/api/echo/delete-message' && method === 'POST') {
+        const body: any = await request.json().catch(() => ({}));
+        await env.DB.prepare('DELETE FROM messages WHERE id = ?').bind(String(body.message_id || '')).run();
+        return json({ success: true, deleted: body.message_id });
+      }
+      return json({ error: 'Not found' }, 404);
+    }
+
     // SPA Assets Fallback for Vite client build
     if (env.ASSETS) {
       return env.ASSETS.fetch(request);
